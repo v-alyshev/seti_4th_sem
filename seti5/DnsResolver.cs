@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 
 namespace seti5;
 
@@ -8,11 +9,19 @@ public class DnsResolver
     private const int DnsPort = 53;
     private const long TimeoutMs = 2000;
     private const int MaxAttempts = 3;
+    private const int MaxSendFailures = 3;
+    private const int MaxPending = ushort.MaxValue + 1;
+    private const int MaxNameLength = 253;
+    private const int MaxPointerJumps = 16;
+    private const int TypeA = 1;
+    private const int TypeCname = 5;
+    private const int ClassIn = 1;
 
     private readonly Dictionary<ushort, Pending> _pending = new();
+    private readonly HashSet<ushort> _unsent = new();
     private readonly byte[] _recvBuffer = new byte[1500];
 
-    private readonly record struct Pending(Connection Conn, string Host, long Deadline, int Attempt);
+    private readonly record struct Pending(Connection Conn, string Host, long Deadline, int Attempt, int SendFailures);
 
     public Socket Socket { get; }
 
@@ -49,45 +58,124 @@ public class DnsResolver
             Console.WriteLine($"Нет доступа к /etc/resolv.conf: {e.Message}");
         }
 
-        return IPAddress.Parse("8.8.8.8");
+        throw new InvalidOperationException(
+            "В системе не найден IPv4 DNS резолвер");
     }
 
     public bool StartQuery(Connection conn, string host)
     {
-        ushort id = (ushort)Random.Shared.Next(0x10000);
-        while (_pending.ContainsKey(id))
-        {
-            id = (ushort)Random.Shared.Next(0x10000);
-        }
-
-        if (!SendQuery(id, host))
+        if (_pending.Count >= MaxPending || !IsValidHost(host))
         {
             return false;
         }
 
-        _pending[id] = new Pending(conn, host, Environment.TickCount64 + TimeoutMs, 1);
+        ushort id = (ushort)Random.Shared.Next(MaxPending);
+        while (_pending.ContainsKey(id))
+        {
+            id++;
+        }
+
+        var pending = new Pending(conn, host, 0, 0, 0);
+        if (!TrySend(id, pending, Environment.TickCount64))
+        {
+            return false;
+        }
+
         conn.DnsId = id;
         return true;
     }
 
-    private bool SendQuery(ushort id, string host)
+    private bool IsValidHost(string host)
+    {
+        Span<byte> packet = stackalloc byte[512];
+        return BuildQuery(packet, 0, host) >= 0;
+    }
+
+    private SocketError SendQuery(ushort id, string host)
     {
         Span<byte> packet = stackalloc byte[512];
         int length = BuildQuery(packet, id, host);
-        if (length < 0)
+
+        Socket.Send(packet[..length], SocketFlags.None, out SocketError error);
+        return error;
+    }
+
+    private bool TrySend(ushort id, Pending pending, long now)
+    {
+        SocketError error = SendQuery(id, pending.Host);
+        switch (error)
         {
+            case SocketError.Success:
+                _unsent.Remove(id);
+                _pending[id] = pending with { Deadline = now + TimeoutMs, Attempt = pending.Attempt + 1 };
+                return true;
+            case SocketError.WouldBlock:
+                if (_unsent.Add(id))
+                {
+                    _pending[id] = pending with { Deadline = now + TimeoutMs };
+                }
+
+                return true;
+            default:
+                _unsent.Remove(id);
+                return RegisterSendFailure(id, pending, now);
+        }
+    }
+
+    private bool RegisterSendFailure(ushort id, Pending pending, long now)
+    {
+        int failures = pending.SendFailures + 1;
+        if (failures >= MaxSendFailures)
+        {
+            Remove(id);
             return false;
         }
 
-        Socket.Send(packet[..length], SocketFlags.None, out SocketError error);
-        return error == SocketError.Success;
+        _pending[id] = pending with { Deadline = now + TimeoutMs, SendFailures = failures };
+        return true;
+    }
+
+    private void Remove(ushort id)
+    {
+        _pending.Remove(id);
+        _unsent.Remove(id);
+    }
+
+    public bool HasUnsent()
+    {
+        return _unsent.Count > 0;
+    }
+
+    public IReadOnlyList<Connection> FlushUnsent()
+    {
+        long now = Environment.TickCount64;
+        var failed = new List<Connection>();
+        foreach (ushort id in _unsent.ToArray())
+        {
+            var p = _pending[id];
+            if (!TrySend(id, p, now))
+            {
+                failed.Add(p.Conn);
+            }
+            else if (_unsent.Contains(id))
+            {
+                break;
+            }
+        }
+
+        return failed;
+    }
+
+    public void ClearSocketError()
+    {
+        Socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error);
     }
 
     public void Cancel(Connection conn)
     {
         if (_pending.TryGetValue(conn.DnsId, out var p) && p.Conn == conn)
         {
-            _pending.Remove(conn.DnsId);
+            Remove(conn.DnsId);
         }
     }
 
@@ -112,13 +200,18 @@ public class DnsResolver
             return false;
         }
 
-        _pending.Remove(id);
+        if (!MatchesQuestion(msg, pending.Host, out int answersPos))
+        {
+            return false;
+        }
+
+        Remove(id);
         conn = pending.Conn;
 
         int rcode = flags & 0x000F;
         if (rcode == 0)
         {
-            address = ParseFirstARecord(msg);
+            address = ParseARecord(msg, pending.Host, answersPos);
         }
 
         return true;
@@ -162,15 +255,23 @@ public class DnsResolver
         foreach (ushort id in expiredIds)
         {
             var p = _pending[id];
-            if (p.Attempt < MaxAttempts)
+            bool alive;
+            if (_unsent.Contains(id))
             {
-                SendQuery(id, p.Host);
-                _pending[id] = p with { Deadline = now + TimeoutMs, Attempt = p.Attempt + 1 };
-                Console.WriteLine($"DNS: повтор запроса {p.Host}, попытка {p.Attempt + 1}/{MaxAttempts}");
+                alive = RegisterSendFailure(id, p, now);
+            }
+            else if (p.Attempt < MaxAttempts)
+            {
+                alive = TrySend(id, p, now);
             }
             else
             {
-                _pending.Remove(id);
+                Remove(id);
+                alive = false;
+            }
+
+            if (!alive)
+            {
                 failed.Add(p.Conn);
             }
         }
@@ -222,29 +323,39 @@ public class DnsResolver
         return pos;
     }
 
-    private static IPAddress? ParseFirstARecord(ReadOnlySpan<byte> m)
+    private static bool MatchesQuestion(ReadOnlySpan<byte> m, string host, out int pos)
     {
+        pos = 12;
+
         int qdCount = (m[4] << 8) | m[5];
-        int anCount = (m[6] << 8) | m[7];
-        int pos = 12;
-
-        for (int i = 0; i < qdCount; i++)
+        if (qdCount != 1)
         {
-            pos = SkipName(m, pos);
-            if (pos < 0 || pos + 4 > m.Length)
-            {
-                return null;
-            }
-
-            pos += 4;
+            return false;
         }
+
+        if (!TryReadName(m, ref pos, out string name) || pos + 4 > m.Length)
+        {
+            return false;
+        }
+
+        int type = (m[pos] << 8) | m[pos + 1];
+        int cls = (m[pos + 2] << 8) | m[pos + 3];
+        pos += 4;
+
+        return type == TypeA && cls == ClassIn && SameName(name, host.TrimEnd('.'));
+    }
+
+    private static IPAddress? ParseARecord(ReadOnlySpan<byte> m, string host, int pos)
+    {
+        int anCount = (m[6] << 8) | m[7];
+        var addresses = new List<(string Owner, IPAddress Address)>();
+        var aliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < anCount; i++)
         {
-            pos = SkipName(m, pos);
-            if (pos < 0 || pos + 10 > m.Length)
+            if (!TryReadName(m, ref pos, out string owner) || pos + 10 > m.Length)
             {
-                return null;
+                break;
             }
 
             int type = (m[pos] << 8) | m[pos + 1];
@@ -254,46 +365,116 @@ public class DnsResolver
 
             if (pos + rdLength > m.Length)
             {
-                return null;
+                break;
             }
 
-            if (type == 1 && cls == 1 && rdLength == 4)
+            if (cls == ClassIn && type == TypeA && rdLength == 4)
             {
-                return new IPAddress(m.Slice(pos, 4));
+                addresses.Add((owner, new IPAddress(m.Slice(pos, 4))));
+            }
+            else if (cls == ClassIn && type == TypeCname)
+            {
+                int dataPos = pos;
+                if (TryReadName(m, ref dataPos, out string target) && dataPos == pos + rdLength)
+                {
+                    aliases[owner] = target;
+                }
             }
 
             pos += rdLength;
         }
 
+        string current = host.TrimEnd('.');
+        for (int step = 0; step <= aliases.Count; step++)
+        {
+            foreach (var (owner, address) in addresses)
+            {
+                if (SameName(owner, current))
+                {
+                    return address;
+                }
+            }
+
+            if (!aliases.TryGetValue(current, out string? next))
+            {
+                break;
+            }
+
+            current = next;
+        }
+
         return null;
     }
 
-    private static int SkipName(ReadOnlySpan<byte> m, int pos)
+    private static bool SameName(string left, string right)
     {
+        return string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TryReadName(ReadOnlySpan<byte> m, ref int pos, out string name)
+    {
+        name = string.Empty;
+        var builder = new StringBuilder();
+        int current = pos;
+        int end = -1;
+        int jumps = 0;
+
         while (true)
         {
-            if (pos >= m.Length)
+            if (current >= m.Length)
             {
-                return -1;
+                return false;
             }
 
-            byte b = m[pos];
+            byte b = m[current];
             if (b == 0)
             {
-                return pos + 1;
+                break;
             }
 
             if ((b & 0xC0) == 0xC0)
             {
-                return pos + 2 <= m.Length ? pos + 2 : -1;
+                if (current + 1 >= m.Length || ++jumps > MaxPointerJumps)
+                {
+                    return false;
+                }
+
+                if (end < 0)
+                {
+                    end = current + 2;
+                }
+
+                current = ((b & 0x3F) << 8) | m[current + 1];
+                continue;
             }
 
-            if ((b & 0xC0) != 0)
+            if ((b & 0xC0) != 0 || current + 1 + b > m.Length)
             {
-                return -1;
+                return false;
             }
 
-            pos += 1 + b;
+            ReadOnlySpan<byte> label = m.Slice(current + 1, b);
+            if (label.Contains((byte)'.'))
+            {
+                return false;
+            }
+
+            if (builder.Length > 0)
+            {
+                builder.Append('.');
+            }
+
+            builder.Append(Encoding.Latin1.GetString(label));
+            if (builder.Length > MaxNameLength)
+            {
+                return false;
+            }
+
+            current += 1 + b;
         }
+
+        pos = end < 0 ? current + 1 : end;
+        name = builder.ToString();
+        return true;
     }
 }

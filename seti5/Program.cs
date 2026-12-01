@@ -32,6 +32,11 @@ public static class Program
             Console.WriteLine($"Ошибка сокета: {e.Message}");
             return 1;
         }
+        catch (InvalidOperationException e)
+        {
+            Console.WriteLine($"Ошибка запуска: {e.Message}");
+            return 1;
+        }
 
         return 0;
     }

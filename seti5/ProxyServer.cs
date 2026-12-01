@@ -7,12 +7,21 @@ namespace seti5;
 public class ProxyServer
 {
     private const int Backlog = 100;
+    private const long AcceptPauseMs = 1000;
     private readonly IPAddress _address = IPAddress.Loopback;
     private readonly int _port;
     private Socket _listener;
     private Dictionary<Socket, Connection> _connections;
     private Dictionary<Socket, Connection> _targets;
     private DnsResolver _dns;
+    private long _acceptResumeAt;
+
+    private readonly HashSet<Socket> _readInterest = new();
+    private readonly HashSet<Socket> _writeInterest = new();
+    private readonly HashSet<Socket> _errorInterest = new();
+    private readonly List<Socket> _readList = new();
+    private readonly List<Socket> _writeList = new();
+    private readonly List<Socket> _errorList = new();
     
     public ProxyServer(int port, IPEndPoint? dnsServer = null)
     {
@@ -21,6 +30,9 @@ public class ProxyServer
         _targets = new Dictionary<Socket, Connection>();
         _listener = CreateListener();
         _dns = new DnsResolver(dnsServer);
+        _readInterest.Add(_listener);
+        _readInterest.Add(_dns.Socket);
+        _errorInterest.Add(_dns.Socket);
     }
 
     private Socket CreateListener()
@@ -42,93 +54,196 @@ public class ProxyServer
         {
             clientSocket = _listener.Accept();
         }
-        catch (SocketException e)
+        catch (SocketException e) when (e.SocketErrorCode is SocketError.WouldBlock
+                                            or SocketError.Interrupted or SocketError.ConnectionAborted)
         {
-            Console.WriteLine($"Ошибка при аццепте:{e.Message}");
             return;
         }
-        
-        clientSocket.Blocking = false;
-        var connection = new Connection(clientSocket);
-        
-        _connections.Add(clientSocket, connection);
-        Console.WriteLine($"Новый клиент с эндпоинтом: {clientSocket.RemoteEndPoint}");
+        catch (SocketException)
+        {
+            PauseAccept();
+            return;
+        }
+
+        try
+        {
+            clientSocket.Blocking = false;
+            var connection = new Connection(clientSocket);
+
+            _connections.Add(clientSocket, connection);
+            UpdateInterest(connection);
+        }
+        catch (Exception)
+        {
+            clientSocket.Close();
+        }
     }
-    
+
+    private void PauseAccept()
+    {
+        _acceptResumeAt = Environment.TickCount64 + AcceptPauseMs;
+        _readInterest.Remove(_listener);
+    }
+
+    private void ResumeAccept()
+    {
+        _acceptResumeAt = 0;
+        _readInterest.Add(_listener);
+    }
+
+    private int GetSelectTimeoutMicroseconds()
+    {
+        int dnsTimeout = _dns.GetTimeoutMicroseconds();
+        if (_acceptResumeAt == 0)
+        {
+            return dnsTimeout;
+        }
+
+        long ms = Math.Max(0, _acceptResumeAt - Environment.TickCount64);
+        int acceptTimeout = (int)(ms * 1000);
+        return dnsTimeout < 0 ? acceptTimeout : Math.Min(dnsTimeout, acceptTimeout);
+    }
+
+    private static void SetInterest(HashSet<Socket> interest, Socket socket, bool wanted)
+    {
+        if (wanted)
+        {
+            interest.Add(socket);
+        }
+        else
+        {
+            interest.Remove(socket);
+        }
+    }
+
+    private void UpdateInterest(Connection connection)
+    {
+        if (connection.State == ConnectionState.Closed)
+        {
+            return;
+        }
+
+        SetInterest(_readInterest, connection.ClientSocket, connection.WantsClientRead());
+        SetInterest(_writeInterest, connection.ClientSocket, connection.WantsClientWrite());
+
+        if (connection.TargetSocket != null)
+        {
+            SetInterest(_readInterest, connection.TargetSocket, connection.WantsTargetRead());
+            SetInterest(_writeInterest, connection.TargetSocket, connection.WantsTargetWrite());
+            SetInterest(_errorInterest, connection.TargetSocket, connection.State == ConnectionState.Connecting);
+        }
+    }
+
+    private void RemoveInterest(Socket socket)
+    {
+        _readInterest.Remove(socket);
+        _writeInterest.Remove(socket);
+        _errorInterest.Remove(socket);
+    }
+
+    private static void FillList(List<Socket> list, HashSet<Socket> interest)
+    {
+        list.Clear();
+        list.AddRange(interest);
+    }
+
+    private void Handle(Connection connection, Action<Connection> handler)
+    {
+        try
+        {
+            handler(connection);
+        }
+        catch (Exception)
+        {
+            CloseConnection(connection);
+        }
+
+        UpdateInterest(connection);
+    }
+
+    private void FailResolve(Connection connection)
+    {
+        Fail(connection, Socks5Protocol.ReplyHostUnreachable);
+    }
+
     public void Run()
     {
         while (true)
         {
-            var readList = new List<Socket> {_listener, _dns.Socket};
-            var writeList = new List<Socket>();
-            foreach (var connectionsValue in  _connections.Values)
+            if (_acceptResumeAt != 0 && Environment.TickCount64 >= _acceptResumeAt)
             {
-                if (connectionsValue.WantsClientRead())
-                {
-                    readList.Add(connectionsValue.ClientSocket);
-                }
+                ResumeAccept();
+            }
 
-                if (connectionsValue.WantsClientWrite())
-                {
-                    writeList.Add(connectionsValue.ClientSocket);
-                }
+            SetInterest(_writeInterest, _dns.Socket, _dns.HasUnsent());
+            FillList(_readList, _readInterest);
+            FillList(_writeList, _writeInterest);
+            FillList(_errorList, _errorInterest);
 
-                if (connectionsValue.WantsTargetRead())
-                {
-                    readList.Add(connectionsValue.TargetSocket!);
-                }
+            Socket.Select(_readList, _writeList, _errorList, GetSelectTimeoutMicroseconds());
 
-                if (connectionsValue.WantsTargetWrite())
+            foreach (var socket in _errorList)
+            {
+                if (socket == _dns.Socket)
                 {
-                    writeList.Add(connectionsValue.TargetSocket!);
+                    _dns.ClearSocketError();
+                }
+                else if (_targets.TryGetValue(socket, out var connection))
+                {
+                    Handle(connection, FinishConnect);
                 }
             }
-            
-            Socket.Select(readList, writeList, null, _dns.GetTimeoutMicroseconds());
 
             foreach (var expired in _dns.TakeExpired())
             {
-                Console.WriteLine("DNS: нет ответа после всех попыток");
-                Fail(expired, Socks5Protocol.ReplyHostUnreachable);
+                Handle(expired, FailResolve);
             }
 
-            if (readList.Contains(_listener))
+            if (_readList.Contains(_listener))
             {
                 AcceptClient();
             }
 
-            if (readList.Contains(_dns.Socket))
+            if (_readList.Contains(_dns.Socket))
             {
                 OnDnsReadable();
             }
+
+            if (_writeList.Contains(_dns.Socket))
+            {
+                foreach (var failed in _dns.FlushUnsent())
+                {
+                    Handle(failed, FailResolve);
+                }
+            }
             
-            foreach (var client in readList)
+            foreach (var client in _readList)
             {
                 if (_connections.TryGetValue(client, out var connection))
                 {
-                    ReadFromClient(connection);
+                    Handle(connection, ReadFromClient);
                 }
                 else if (_targets.TryGetValue(client, out connection))
                 {
-                    ReadFromTarget(connection);
+                    Handle(connection, ReadFromTarget);
                 }
             }
 
-            foreach (var socket in writeList)
+            foreach (var socket in _writeList)
             {
                 if (_connections.TryGetValue(socket, out var connection))
                 {
-                    SendToClient(connection);
+                    Handle(connection, SendToClient);
                 }
                 else if (_targets.TryGetValue(socket, out connection))
                 {
                     if (connection.State == ConnectionState.Connecting)
                     {
-                        FinishConnect(connection);
+                        Handle(connection, FinishConnect);
                     }
                     else
                     {
-                        SendToTarget(connection);
+                        Handle(connection, SendToTarget);
                     }
                 }
             }
@@ -147,17 +262,14 @@ public class ProxyServer
                 case ParseRes.NeedMoreData:
                     break;
                 case ParseRes.Invalid:
-                    Console.WriteLine("Версия не socks5 или пришел мусор");
                     CloseConnection(connection);
                     break;
                 case ParseRes.NoRequiredMethod:
-                    Console.WriteLine("Нет нужного метода (без лоигна, пароля)");
                     connection.ClientTargetBuffer.Consume(lenght);
                     QueueHelloAnswer(connection, Socks5Protocol.MethodNoAcceptable);
                     connection.State = ConnectionState.ClosingAfterReply;
                     break;
                 case ParseRes.Succesfull:
-                    Console.WriteLine("Приветствие принято");
                     connection.ClientTargetBuffer.Consume(lenght);
                     connection.State = ConnectionState.RequestWait;
                     QueueHelloAnswer(connection, Socks5Protocol.RequiredMethod);
@@ -175,15 +287,12 @@ public class ProxyServer
                 case ParseRes.NeedMoreData:
                     break;
                 case ParseRes.Invalid:
-                    Console.WriteLine("Версия не socks5 или пришел мусор");
                     CloseConnection(connection);
                     break;
                 case ParseRes.UnsupportedCommand:
-                    Console.WriteLine("Команда не поддерживается (нужен только CONNECT)");
                     Fail(connection, Socks5Protocol.ReplyCommandNotSupported);
                     break;
                 case ParseRes.UnsupportedAddrType:
-                    Console.WriteLine("Тип адреса не поддерживается (нужны IPv4 и домен)");
                     Fail(connection, Socks5Protocol.ReplyAddressTypeNotSupported);
                     break;
                 case ParseRes.Succesfull:
@@ -201,10 +310,10 @@ public class ProxyServer
         connection.TargetClientBufer.Write(answer[..length]);
     }
 
-    private void QueueReply(Connection connection, byte code)
+    private void QueueReply(Connection connection, byte code, IPEndPoint? boundEndPoint = null)
     {
         Span<byte> reply = stackalloc byte[10];
-        int length = Socks5Protocol.WriteReply(reply, code);
+        int length = Socks5Protocol.WriteReply(reply, code, boundEndPoint);
         connection.TargetClientBufer.Write(reply[..length]);
     }
 
@@ -214,19 +323,16 @@ public class ProxyServer
 
         if (request.Address != null)
         {
-            Console.WriteLine($"CONNECT {request.Address}:{request.Port}");
             StartConnect(connection, request.Address, request.Port);
             return;
         }
 
-        Console.WriteLine($"CONNECT {request.Host}:{request.Port}");
         if (_dns.StartQuery(connection, request.Host!))
         {
             connection.State = ConnectionState.Resolving;
         }
         else
         {
-            Console.WriteLine("Не удалось отправить DNS-запрос");
             Fail(connection, Socks5Protocol.ReplyHostUnreachable);
         }
     }
@@ -238,6 +344,20 @@ public class ProxyServer
             return;
         }
 
+        try
+        {
+            OnResolved(connection, address);
+        }
+        catch (Exception)
+        {
+            CloseConnection(connection);
+        }
+
+        UpdateInterest(connection);
+    }
+
+    private void OnResolved(Connection connection, IPAddress? address)
+    {
         if (connection.State != ConnectionState.Resolving)
         {
             return;
@@ -245,7 +365,6 @@ public class ProxyServer
 
         if (address == null)
         {
-            Console.WriteLine("DNS: имя не разрешилось");
             Fail(connection, Socks5Protocol.ReplyHostUnreachable);
             return;
         }
@@ -255,14 +374,14 @@ public class ProxyServer
 
     private void StartConnect(Connection connection, IPAddress address, int port)
     {
-        var target = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-        target.Blocking = false;
-        connection.TargetSocket = target;
-        _targets[target] = connection;
-        connection.State = ConnectionState.Connecting;
-
         try
         {
+            var target = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            connection.TargetSocket = target;
+            _targets[target] = connection;
+            target.Blocking = false;
+            connection.State = ConnectionState.Connecting;
+
             target.Connect(new IPEndPoint(address, port));
         }
         catch (SocketException e) when (e.SocketErrorCode is SocketError.WouldBlock or SocketError.InProgress)
@@ -270,14 +389,13 @@ public class ProxyServer
         }
         catch (SocketException e)
         {
-            Console.WriteLine($"Ошибка подключения: {e.SocketErrorCode}");
             Fail(connection, MapConnectError(e.SocketErrorCode));
         }
     }
 
     private void FinishConnect(Connection connection)
     {
-        if (!connection.WantsTargetWrite())
+        if (connection.State != ConnectionState.Connecting)
         {
             return;
         }
@@ -285,12 +403,12 @@ public class ProxyServer
         int err = (int)connection.TargetSocket!.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error)!;
         if (err != 0)
         {
-            Console.WriteLine($"Ошибка подключения: {(SocketError)err}");
             Fail(connection, MapConnectError((SocketError)err));
             return;
         }
 
-        QueueReply(connection, Socks5Protocol.ReplySucceeded);
+        var boundEndPoint = (IPEndPoint?)connection.TargetSocket.LocalEndPoint;
+        QueueReply(connection, Socks5Protocol.ReplySucceeded, boundEndPoint);
         connection.State = ConnectionState.Relaying;
     }
 
@@ -301,11 +419,10 @@ public class ProxyServer
             case SocketError.ConnectionRefused:
                 return Socks5Protocol.ReplyConnectionRefused;
             case SocketError.HostUnreachable:
+            case SocketError.TimedOut:
                 return Socks5Protocol.ReplyHostUnreachable;
             case SocketError.NetworkUnreachable:
                 return Socks5Protocol.ReplyNetworkUnreachable;
-            case SocketError.TimedOut:
-                return Socks5Protocol.ReplyTtlExpired;
             default:
                 return Socks5Protocol.ReplyGeneralFailure;
         }
@@ -328,7 +445,6 @@ public class ProxyServer
                 {
                     connection.ClientTargetBuffer.Commit(num);
                     ProcessData(connection);
-                    //Console.WriteLine($"Получено {num} байт");
                 }
                 else if (connection.State == ConnectionState.Relaying)
                 {
@@ -344,7 +460,6 @@ public class ProxyServer
             case SocketError.WouldBlock:
                 break;
             default:
-                Console.WriteLine($"Ошибка чтения: {errorCode}");
                 CloseConnection(connection);
                 break;
         }
@@ -377,7 +492,6 @@ public class ProxyServer
             case SocketError.WouldBlock:
                 break;
             default:
-                Console.WriteLine($"Ошибка чтения: {errorCode}");
                 CloseConnection(connection);
                 break;
         }
@@ -401,7 +515,6 @@ public class ProxyServer
             case SocketError.WouldBlock:
                 break;
             default:
-                Console.WriteLine($"Ошибка записи: {errorCode}");
                 CloseConnection(connection);
                 return;
         }
@@ -434,7 +547,6 @@ public class ProxyServer
             case SocketError.WouldBlock:
                 break;
             default:
-                Console.WriteLine($"Ошибка записи: {errorCode}");
                 CloseConnection(connection);
                 return;
         }
@@ -465,9 +577,8 @@ public class ProxyServer
                 connection.ClientWriteShutdown = true;
             }
         }
-        catch (SocketException e)
+        catch (SocketException)
         {
-            Console.WriteLine($"Ошибка shutdown: {e.SocketErrorCode}");
             CloseConnection(connection);
             return;
         }
@@ -500,6 +611,7 @@ public class ProxyServer
             return;
         }
 
+        RemoveInterest(connection.TargetSocket);
         _targets.Remove(connection.TargetSocket);
         connection.TargetSocket.Close();
         connection.TargetSocket = null;
@@ -515,7 +627,13 @@ public class ProxyServer
         connection.State = ConnectionState.Closed;
         _dns.Cancel(connection);
         CloseTarget(connection);
+        RemoveInterest(connection.ClientSocket);
         connection.ClientSocket.Close();
         _connections.Remove(connection.ClientSocket);
+
+        if (_acceptResumeAt != 0)
+        {
+            ResumeAccept();
+        }
     }
 }

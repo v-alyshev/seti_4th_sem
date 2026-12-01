@@ -27,6 +27,8 @@ public class Connection(Socket socket)
             case ConnectionState.HelloWait:
             case ConnectionState.RequestWait:
                 return !ClientTargetBuffer.IsFull();
+            case ConnectionState.Resolving:
+            case ConnectionState.Connecting:
             case ConnectionState.Relaying:
                 return !ClientReadClosed && !ClientTargetBuffer.IsFull();
             default:

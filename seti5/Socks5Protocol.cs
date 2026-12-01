@@ -12,6 +12,7 @@ public class Socks5Protocol
     public const byte RequiredMethod = 0x00;
     public const byte MethodNoAcceptable = 0xFF;
     private const byte CmdConnect = 0x01;
+    private const byte Reserved = 0x00;
     private const byte AtypIPv4 = 0x01;
     private const byte AtypDomain = 0x03;
 
@@ -20,7 +21,6 @@ public class Socks5Protocol
     public const byte ReplyNetworkUnreachable = 0x03;
     public const byte ReplyHostUnreachable = 0x04;
     public const byte ReplyConnectionRefused = 0x05;
-    public const byte ReplyTtlExpired = 0x06;
     public const byte ReplyCommandNotSupported = 0x07;
     public const byte ReplyAddressTypeNotSupported = 0x08;
 
@@ -65,6 +65,11 @@ public class Socks5Protocol
         }
 
         if (data[0] != ProtocolVersion)
+        {
+            return ParseRes.Invalid;
+        }
+
+        if (data[2] != Reserved)
         {
             return ParseRes.Invalid;
         }
@@ -128,12 +133,20 @@ public class Socks5Protocol
         return 2;
     }
 
-    public static int WriteReply(Span<byte> span, byte code)
+    public static int WriteReply(Span<byte> span, byte code, IPEndPoint? boundEndPoint = null)
     {
         span[..10].Clear();
         span[0] = ProtocolVersion;
         span[1] = code;
         span[3] = AtypIPv4;
+
+        if (boundEndPoint != null)
+        {
+            boundEndPoint.Address.TryWriteBytes(span.Slice(4, 4), out _);
+            span[8] = (byte)(boundEndPoint.Port >> 8);
+            span[9] = (byte)boundEndPoint.Port;
+        }
+
         return 10;
     }
 }
