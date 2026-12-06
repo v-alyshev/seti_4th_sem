@@ -96,6 +96,12 @@ public class RingBuffer
         return true;
     }
 
+    public void Clear()
+    {
+        _head = 0;
+        _count = 0;
+    }
+
     public bool IsEmpty()
     {
         return _count == 0;

@@ -8,13 +8,18 @@ public class ProxyServer
 {
     private const int Backlog = 100;
     private const long AcceptPauseMs = 1000;
+    private const int MaxUdpPayload = 65535;
+    private const int MaxDatagramsPerRead = 32;
+    private const long UdpCacheMs = 30000;
     private readonly IPAddress _address = IPAddress.Loopback;
     private readonly int _port;
     private Socket _listener;
     private Dictionary<Socket, Connection> _connections;
     private Dictionary<Socket, Connection> _targets;
+    private Dictionary<Socket, Connection> _udpSockets;
     private DnsResolver _dns;
     private long _acceptResumeAt;
+    private readonly byte[] _udpBuffer = new byte[Socks5Protocol.Ipv4DatagramHeaderLength + MaxUdpPayload];
 
     private readonly HashSet<Socket> _readInterest = new();
     private readonly HashSet<Socket> _writeInterest = new();
@@ -28,6 +33,7 @@ public class ProxyServer
         _port = port;
         _connections = new Dictionary<Socket, Connection>();
         _targets = new Dictionary<Socket, Connection>();
+        _udpSockets = new Dictionary<Socket, Connection>();
         _listener = CreateListener();
         _dns = new DnsResolver(dnsServer);
         _readInterest.Add(_listener);
@@ -132,6 +138,11 @@ public class ProxyServer
             SetInterest(_writeInterest, connection.TargetSocket, connection.WantsTargetWrite());
             SetInterest(_errorInterest, connection.TargetSocket, connection.State == ConnectionState.Connecting);
         }
+
+        if (connection.Udp != null)
+        {
+            SetInterest(_readInterest, connection.Udp.Socket, connection.State == ConnectionState.UdpAssociated);
+        }
     }
 
     private void RemoveInterest(Socket socket)
@@ -163,6 +174,12 @@ public class ProxyServer
 
     private void FailResolve(Connection connection)
     {
+        if (connection.State == ConnectionState.UdpAssociated)
+        {
+            DropPendingDatagram(connection.Udp!);
+            return;
+        }
+
         Fail(connection, Socks5Protocol.ReplyHostUnreachable);
     }
 
@@ -226,6 +243,10 @@ public class ProxyServer
                 else if (_targets.TryGetValue(client, out connection))
                 {
                     Handle(connection, ReadFromTarget);
+                }
+                else if (_udpSockets.TryGetValue(client, out connection))
+                {
+                    Handle(connection, ReadFromUdp);
                 }
             }
 
@@ -319,6 +340,12 @@ public class ProxyServer
 
     private void StartRequest(Connection connection, ConnectRequest request)
     {
+        if (request.Command == Socks5Protocol.CmdUdpAssociate)
+        {
+            StartUdpAssociate(connection, request);
+            return;
+        }
+
         connection.Port = request.Port;
 
         if (request.Address != null)
@@ -334,6 +361,158 @@ public class ProxyServer
         else
         {
             Fail(connection, Socks5Protocol.ReplyHostUnreachable);
+        }
+    }
+
+    private void StartUdpAssociate(Connection connection, ConnectRequest request)
+    {
+        var clientEndPoint = (IPEndPoint)connection.ClientSocket.RemoteEndPoint!;
+        var localEndPoint = (IPEndPoint)connection.ClientSocket.LocalEndPoint!;
+
+        try
+        {
+            var relay = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            connection.Udp = new UdpAssociation(relay, clientEndPoint.Address, request.Port);
+            _udpSockets[relay] = connection;
+            relay.Blocking = false;
+            relay.Bind(new IPEndPoint(IPAddress.Any, 0));
+
+            var relayEndPoint = (IPEndPoint)relay.LocalEndPoint!;
+            QueueReply(connection, Socks5Protocol.ReplySucceeded,
+                new IPEndPoint(localEndPoint.Address, relayEndPoint.Port));
+        }
+        catch (SocketException)
+        {
+            Fail(connection, Socks5Protocol.ReplyGeneralFailure);
+            return;
+        }
+
+        connection.ClientTargetBuffer.Clear();
+        connection.State = ConnectionState.UdpAssociated;
+    }
+
+    private void ReadFromUdp(Connection connection)
+    {
+        var udp = connection.Udp;
+        if (connection.State != ConnectionState.UdpAssociated || udp == null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < MaxDatagramsPerRead; i++)
+        {
+            EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+            int num;
+            try
+            {
+                num = udp.Socket.ReceiveFrom(_udpBuffer, Socks5Protocol.Ipv4DatagramHeaderLength,
+                    MaxUdpPayload, SocketFlags.None, ref remote);
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock)
+            {
+                return;
+            }
+            catch (SocketException e) when (e.SocketErrorCode is SocketError.ConnectionReset
+                                                or SocketError.MessageSize or SocketError.Interrupted)
+            {
+                continue;
+            }
+
+            var from = (IPEndPoint)remote;
+            if (from.Address.Equals(udp.ClientAddress) && (udp.ClientPort == 0 || from.Port == udp.ClientPort))
+            {
+                OnClientDatagram(connection, udp, from, num);
+            }
+            else
+            {
+                OnRemoteDatagram(udp, from, num);
+            }
+        }
+    }
+
+    private void OnClientDatagram(Connection connection, UdpAssociation udp, IPEndPoint from, int num)
+    {
+        var data = new ReadOnlySpan<byte>(_udpBuffer, Socks5Protocol.Ipv4DatagramHeaderLength, num);
+        if (!Socks5Protocol.ParseDatagram(data, out DatagramHeader header))
+        {
+            return;
+        }
+
+        if (udp.ClientPort == 0)
+        {
+            udp.ClientPort = from.Port;
+        }
+
+        ReadOnlySpan<byte> payload = data[header.Length..];
+        if (header.Address != null)
+        {
+            SendDatagram(udp.Socket, payload, new IPEndPoint(header.Address, header.Port));
+            return;
+        }
+
+        string host = header.Host!;
+        if (udp.CacheAddress != null && string.Equals(udp.CacheHost, host, StringComparison.OrdinalIgnoreCase)
+                                     && Environment.TickCount64 < udp.CacheUntil)
+        {
+            SendDatagram(udp.Socket, payload, new IPEndPoint(udp.CacheAddress, header.Port));
+            return;
+        }
+
+        if (udp.PendingHost != null || !_dns.StartQuery(connection, host))
+        {
+            return;
+        }
+
+        udp.PendingHost = host;
+        udp.PendingPort = header.Port;
+        udp.PendingPayload = payload.ToArray();
+    }
+
+    private void OnRemoteDatagram(UdpAssociation udp, IPEndPoint from, int num)
+    {
+        if (udp.ClientPort == 0)
+        {
+            return;
+        }
+
+        int headerLength = Socks5Protocol.WriteDatagramHeader(
+            new Span<byte>(_udpBuffer, 0, Socks5Protocol.Ipv4DatagramHeaderLength), from);
+        SendDatagram(udp.Socket, new ReadOnlySpan<byte>(_udpBuffer, 0, headerLength + num),
+            new IPEndPoint(udp.ClientAddress, udp.ClientPort));
+    }
+
+    private void OnUdpResolved(Connection connection, IPAddress? address)
+    {
+        var udp = connection.Udp!;
+        byte[]? payload = udp.PendingPayload;
+        string? host = udp.PendingHost;
+        DropPendingDatagram(udp);
+
+        if (address == null || payload == null || host == null)
+        {
+            return;
+        }
+
+        udp.CacheHost = host;
+        udp.CacheAddress = address;
+        udp.CacheUntil = Environment.TickCount64 + UdpCacheMs;
+        SendDatagram(udp.Socket, payload, new IPEndPoint(address, udp.PendingPort));
+    }
+
+    private static void DropPendingDatagram(UdpAssociation udp)
+    {
+        udp.PendingPayload = null;
+        udp.PendingHost = null;
+    }
+
+    private static void SendDatagram(Socket socket, ReadOnlySpan<byte> data, IPEndPoint destination)
+    {
+        try
+        {
+            socket.SendTo(data, SocketFlags.None, destination);
+        }
+        catch (SocketException)
+        {
         }
     }
 
@@ -358,6 +537,12 @@ public class ProxyServer
 
     private void OnResolved(Connection connection, IPAddress? address)
     {
+        if (connection.State == ConnectionState.UdpAssociated)
+        {
+            OnUdpResolved(connection, address);
+            return;
+        }
+
         if (connection.State != ConnectionState.Resolving)
         {
             return;
@@ -443,8 +628,11 @@ public class ProxyServer
             case SocketError.Success:
                 if (num > 0)
                 {
-                    connection.ClientTargetBuffer.Commit(num);
-                    ProcessData(connection);
+                    if (connection.State != ConnectionState.UdpAssociated)
+                    {
+                        connection.ClientTargetBuffer.Commit(num);
+                        ProcessData(connection);
+                    }
                 }
                 else if (connection.State == ConnectionState.Relaying)
                 {
@@ -600,6 +788,7 @@ public class ProxyServer
 
         _dns.Cancel(connection);
         CloseTarget(connection);
+        CloseUdp(connection);
         QueueReply(connection, code);
         connection.State = ConnectionState.ClosingAfterReply;
     }
@@ -617,6 +806,19 @@ public class ProxyServer
         connection.TargetSocket = null;
     }
 
+    private void CloseUdp(Connection connection)
+    {
+        if (connection.Udp == null)
+        {
+            return;
+        }
+
+        RemoveInterest(connection.Udp.Socket);
+        _udpSockets.Remove(connection.Udp.Socket);
+        connection.Udp.Socket.Close();
+        connection.Udp = null;
+    }
+
     private void CloseConnection(Connection connection)
     {
         if (connection.State == ConnectionState.Closed)
@@ -627,6 +829,7 @@ public class ProxyServer
         connection.State = ConnectionState.Closed;
         _dns.Cancel(connection);
         CloseTarget(connection);
+        CloseUdp(connection);
         RemoveInterest(connection.ClientSocket);
         connection.ClientSocket.Close();
         _connections.Remove(connection.ClientSocket);

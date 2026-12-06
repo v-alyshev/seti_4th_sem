@@ -7,6 +7,7 @@ public class Connection(Socket socket)
 {
     public readonly Socket ClientSocket = socket;
     public Socket? TargetSocket;
+    public UdpAssociation? Udp;
     private const int Capacity = 16 * 1024; 
     public RingBuffer ClientTargetBuffer = new RingBuffer(Capacity);
     public RingBuffer TargetClientBufer = new RingBuffer(Capacity);
@@ -31,6 +32,8 @@ public class Connection(Socket socket)
             case ConnectionState.Connecting:
             case ConnectionState.Relaying:
                 return !ClientReadClosed && !ClientTargetBuffer.IsFull();
+            case ConnectionState.UdpAssociated:
+                return true;
             default:
                 return false;
         }

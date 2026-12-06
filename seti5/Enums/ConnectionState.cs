@@ -7,6 +7,7 @@ public enum ConnectionState
     Resolving,
     Connecting,
     Relaying,
+    UdpAssociated,
     ClosingAfterReply,
     Closed
 }

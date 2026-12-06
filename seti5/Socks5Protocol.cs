@@ -4,14 +4,19 @@ using seti5.Enums;
 
 namespace seti5;
 
-public readonly record struct ConnectRequest(IPAddress? Address, string? Host, int Port);
+public readonly record struct ConnectRequest(byte Command, IPAddress? Address, string? Host, int Port);
+
+public readonly record struct DatagramHeader(IPAddress? Address, string? Host, int Port, int Length);
 
 public class Socks5Protocol
 {
     private const byte ProtocolVersion = 0x05;
     public const byte RequiredMethod = 0x00;
     public const byte MethodNoAcceptable = 0xFF;
-    private const byte CmdConnect = 0x01;
+    public const byte CmdConnect = 0x01;
+    public const byte CmdUdpAssociate = 0x03;
+    public const int Ipv4DatagramHeaderLength = 10;
+    private const byte NoFragment = 0x00;
     private const byte Reserved = 0x00;
     private const byte AtypIPv4 = 0x01;
     private const byte AtypDomain = 0x03;
@@ -74,10 +79,53 @@ public class Socks5Protocol
             return ParseRes.Invalid;
         }
 
-        if (data[1] != CmdConnect)
+        if (data[1] != CmdConnect && data[1] != CmdUdpAssociate)
         {
             return ParseRes.UnsupportedCommand;
         }
+
+        ParseRes res = ParseAddress(data, out IPAddress? address, out string? host, out int port, out int total);
+        if (res != ParseRes.Succesfull)
+        {
+            return res;
+        }
+
+        request = new ConnectRequest(data[1], address, host, port);
+        lenght = total;
+        return ParseRes.Succesfull;
+    }
+
+    public static bool ParseDatagram(ReadOnlySpan<byte> data, out DatagramHeader header)
+    {
+        header = default;
+
+        if (data.Length < 4)
+        {
+            return false;
+        }
+
+        if (data[0] != Reserved || data[1] != Reserved || data[2] != NoFragment)
+        {
+            return false;
+        }
+
+        ParseRes res = ParseAddress(data, out IPAddress? address, out string? host, out int port, out int total);
+        if (res != ParseRes.Succesfull)
+        {
+            return false;
+        }
+
+        header = new DatagramHeader(address, host, port, total);
+        return true;
+    }
+
+    private static ParseRes ParseAddress(
+        ReadOnlySpan<byte> data, out IPAddress? address, out string? host, out int port, out int total)
+    {
+        address = null;
+        host = null;
+        port = 0;
+        total = 0;
 
         byte atyp = data[3];
         int addrLenght;
@@ -99,17 +147,17 @@ public class Socks5Protocol
             return ParseRes.UnsupportedAddrType;
         }
 
-        int total = 4 + addrLenght + 2;
-        if (data.Length < total)
+        int end = 4 + addrLenght + 2;
+        if (data.Length < end)
         {
             return ParseRes.NeedMoreData;
         }
 
-        int port = (data[total - 2] << 8) | data[total - 1];
+        port = (data[end - 2] << 8) | data[end - 1];
 
         if (atyp == AtypIPv4)
         {
-            request = new ConnectRequest(new IPAddress(data.Slice(4, 4)), null, port);
+            address = new IPAddress(data.Slice(4, 4));
         }
         else
         {
@@ -118,11 +166,10 @@ public class Socks5Protocol
                 return ParseRes.Invalid;
             }
 
-            string host = Encoding.ASCII.GetString(data.Slice(5, data[4]));
-            request = new ConnectRequest(null, host, port);
+            host = Encoding.ASCII.GetString(data.Slice(5, data[4]));
         }
 
-        lenght = total;
+        total = end;
         return ParseRes.Succesfull;
     }
 
@@ -148,5 +195,15 @@ public class Socks5Protocol
         }
 
         return 10;
+    }
+
+    public static int WriteDatagramHeader(Span<byte> span, IPEndPoint source)
+    {
+        span[..Ipv4DatagramHeaderLength].Clear();
+        span[3] = AtypIPv4;
+        source.Address.TryWriteBytes(span.Slice(4, 4), out _);
+        span[8] = (byte)(source.Port >> 8);
+        span[9] = (byte)source.Port;
+        return Ipv4DatagramHeaderLength;
     }
 }
