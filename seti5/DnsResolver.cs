@@ -10,6 +10,7 @@ public class DnsResolver
     private const long TimeoutMs = 2000;
     private const int MaxAttempts = 3;
     private const int MaxSendFailures = 3;
+    private const int MaxFlushPerCall = 32;
     private const int MaxPending = ushort.MaxValue + 1;
     private const int MaxNameLength = 253;
     private const int MaxPointerJumps = 16;
@@ -19,6 +20,7 @@ public class DnsResolver
 
     private readonly Dictionary<ushort, Pending> _pending = new();
     private readonly HashSet<ushort> _unsent = new();
+    private readonly PriorityQueue<ushort, long> _deadlines = new();
     private readonly byte[] _recvBuffer = new byte[1500];
 
     private readonly record struct Pending(Connection Conn, string Host, long Deadline, int Attempt, int SendFailures);
@@ -107,12 +109,15 @@ public class DnsResolver
         {
             case SocketError.Success:
                 _unsent.Remove(id);
-                _pending[id] = pending with { Deadline = now + TimeoutMs, Attempt = pending.Attempt + 1 };
+                Store(id, pending with
+                {
+                    Deadline = now + TimeoutMs, Attempt = pending.Attempt + 1, SendFailures = 0
+                });
                 return true;
             case SocketError.WouldBlock:
                 if (_unsent.Add(id))
                 {
-                    _pending[id] = pending with { Deadline = now + TimeoutMs };
+                    Store(id, pending with { Deadline = now + TimeoutMs });
                 }
 
                 return true;
@@ -131,8 +136,14 @@ public class DnsResolver
             return false;
         }
 
-        _pending[id] = pending with { Deadline = now + TimeoutMs, SendFailures = failures };
+        Store(id, pending with { Deadline = now + TimeoutMs, SendFailures = failures });
         return true;
+    }
+
+    private void Store(ushort id, Pending pending)
+    {
+        _pending[id] = pending;
+        _deadlines.Enqueue(id, pending.Deadline);
     }
 
     private void Remove(ushort id)
@@ -150,7 +161,17 @@ public class DnsResolver
     {
         long now = Environment.TickCount64;
         var failed = new List<Connection>();
-        foreach (ushort id in _unsent.ToArray())
+        var batch = new List<ushort>(MaxFlushPerCall);
+        foreach (ushort id in _unsent)
+        {
+            batch.Add(id);
+            if (batch.Count == MaxFlushPerCall)
+            {
+                break;
+            }
+        }
+
+        foreach (ushort id in batch)
         {
             var p = _pending[id];
             if (!TrySend(id, p, now))
@@ -195,7 +216,7 @@ public class DnsResolver
         int flags = (msg[2] << 8) | msg[3];
 
         bool isResponse = (flags & 0x8000) != 0;
-        if (!isResponse || !_pending.TryGetValue(id, out var pending))
+        if (!isResponse || !_pending.TryGetValue(id, out var pending) || pending.Attempt == 0)
         {
             return false;
         }
@@ -211,7 +232,8 @@ public class DnsResolver
         int rcode = flags & 0x000F;
         if (rcode == 0)
         {
-            address = ParseARecord(msg, pending.Host, answersPos);
+            bool truncated = (flags & 0x0200) != 0;
+            address = ParseARecord(msg, pending.Host, answersPos, truncated);
         }
 
         return true;
@@ -219,42 +241,37 @@ public class DnsResolver
 
     public int GetTimeoutMicroseconds()
     {
-        if (_pending.Count == 0)
+        while (_deadlines.TryPeek(out ushort id, out long deadline))
         {
-            return -1;
+            if (_pending.TryGetValue(id, out var p) && p.Deadline == deadline)
+            {
+                long ms = Math.Max(0, deadline - Environment.TickCount64);
+                return (int)(ms * 1000);
+            }
+
+            _deadlines.Dequeue();
         }
 
-        long earliest = long.MaxValue;
-        foreach (var p in _pending.Values)
-        {
-            earliest = Math.Min(earliest, p.Deadline);
-        }
-
-        long ms = Math.Max(0, earliest - Environment.TickCount64);
-        return (int)(ms * 1000);
+        return -1;
     }
 
     public IReadOnlyList<Connection> TakeExpired()
     {
-        if (_pending.Count == 0)
+        long now = Environment.TickCount64;
+        if (!_deadlines.TryPeek(out _, out long first) || first > now)
         {
             return Array.Empty<Connection>();
         }
 
-        long now = Environment.TickCount64;
-        var expiredIds = new List<ushort>();
-        foreach (var (id, p) in _pending)
-        {
-            if (p.Deadline <= now)
-            {
-                expiredIds.Add(id);
-            }
-        }
-
         var failed = new List<Connection>();
-        foreach (ushort id in expiredIds)
+        while (_deadlines.TryPeek(out ushort id, out long deadline) && deadline <= now)
         {
-            var p = _pending[id];
+            _deadlines.Dequeue();
+            if (!_pending.TryGetValue(id, out var p) || p.Deadline != deadline)
+            {
+                continue;
+            }
+
             bool alive;
             if (_unsent.Contains(id))
             {
@@ -345,16 +362,18 @@ public class DnsResolver
         return type == TypeA && cls == ClassIn && SameName(name, host.TrimEnd('.'));
     }
 
-    private static IPAddress? ParseARecord(ReadOnlySpan<byte> m, string host, int pos)
+    private static IPAddress? ParseARecord(ReadOnlySpan<byte> m, string host, int pos, bool truncated)
     {
         int anCount = (m[6] << 8) | m[7];
         var addresses = new List<(string Owner, IPAddress Address)>();
         var aliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        bool complete = true;
 
         for (int i = 0; i < anCount; i++)
         {
             if (!TryReadName(m, ref pos, out string owner) || pos + 10 > m.Length)
             {
+                complete = false;
                 break;
             }
 
@@ -365,6 +384,7 @@ public class DnsResolver
 
             if (pos + rdLength > m.Length)
             {
+                complete = false;
                 break;
             }
 
@@ -375,13 +395,31 @@ public class DnsResolver
             else if (cls == ClassIn && type == TypeCname)
             {
                 int dataPos = pos;
-                if (TryReadName(m, ref dataPos, out string target) && dataPos == pos + rdLength)
+                if (!TryReadName(m, ref dataPos, out string target) || dataPos != pos + rdLength)
+                {
+                    complete = false;
+                    break;
+                }
+
+                if (aliases.TryGetValue(owner, out string? known))
+                {
+                    if (!SameName(known, target))
+                    {
+                        return null;
+                    }
+                }
+                else
                 {
                     aliases[owner] = target;
                 }
             }
 
             pos += rdLength;
+        }
+
+        if (!complete && !truncated)
+        {
+            return null;
         }
 
         string current = host.TrimEnd('.');

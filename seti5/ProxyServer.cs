@@ -8,6 +8,8 @@ public class ProxyServer
 {
     private const int Backlog = 100;
     private const long AcceptPauseMs = 1000;
+    private const long HandshakeTimeoutMs = 10000;
+    private const long ConnectTimeoutMs = 15000;
     private const int MaxUdpPayload = 65535;
     private const int MaxDatagramsPerRead = 32;
     private const long UdpCacheMs = 30000;
@@ -18,6 +20,8 @@ public class ProxyServer
     private Dictionary<Socket, Connection> _targets;
     private Dictionary<Socket, Connection> _udpSockets;
     private DnsResolver _dns;
+    private readonly TimeoutQueue _handshakeTimeouts = new(HandshakeTimeoutMs);
+    private readonly TimeoutQueue _connectTimeouts = new(ConnectTimeoutMs);
     private long _acceptResumeAt;
     private readonly byte[] _udpBuffer = new byte[Socks5Protocol.Ipv4DatagramHeaderLength + MaxUdpPayload];
 
@@ -77,6 +81,7 @@ public class ProxyServer
             var connection = new Connection(clientSocket);
 
             _connections.Add(clientSocket, connection);
+            _handshakeTimeouts.Add(connection);
             UpdateInterest(connection);
         }
         catch (Exception)
@@ -99,15 +104,32 @@ public class ProxyServer
 
     private int GetSelectTimeoutMicroseconds()
     {
-        int dnsTimeout = _dns.GetTimeoutMicroseconds();
-        if (_acceptResumeAt == 0)
+        int timeout = _dns.GetTimeoutMicroseconds();
+        timeout = MinTimeout(timeout, _handshakeTimeouts.GetTimeoutMicroseconds());
+        timeout = MinTimeout(timeout, _connectTimeouts.GetTimeoutMicroseconds());
+
+        if (_acceptResumeAt != 0)
         {
-            return dnsTimeout;
+            long ms = Math.Max(0, _acceptResumeAt - Environment.TickCount64);
+            timeout = MinTimeout(timeout, (int)(ms * 1000));
         }
 
-        long ms = Math.Max(0, _acceptResumeAt - Environment.TickCount64);
-        int acceptTimeout = (int)(ms * 1000);
-        return dnsTimeout < 0 ? acceptTimeout : Math.Min(dnsTimeout, acceptTimeout);
+        return timeout;
+    }
+
+    private static int MinTimeout(int left, int right)
+    {
+        if (left < 0)
+        {
+            return right;
+        }
+
+        if (right < 0)
+        {
+            return left;
+        }
+
+        return Math.Min(left, right);
     }
 
     private static void SetInterest(HashSet<Socket> interest, Socket socket, bool wanted)
@@ -172,6 +194,11 @@ public class ProxyServer
         UpdateInterest(connection);
     }
 
+    private void FailConnect(Connection connection)
+    {
+        Fail(connection, Socks5Protocol.ReplyHostUnreachable);
+    }
+
     private void FailResolve(Connection connection)
     {
         if (connection.State == ConnectionState.UdpAssociated)
@@ -214,6 +241,16 @@ public class ProxyServer
             foreach (var expired in _dns.TakeExpired())
             {
                 Handle(expired, FailResolve);
+            }
+
+            foreach (var expired in _handshakeTimeouts.TakeExpired())
+            {
+                Handle(expired, CloseConnection);
+            }
+
+            foreach (var expired in _connectTimeouts.TakeExpired())
+            {
+                Handle(expired, FailConnect);
             }
 
             if (_readList.Contains(_listener))
@@ -289,6 +326,7 @@ public class ProxyServer
                     connection.ClientTargetBuffer.Consume(lenght);
                     QueueHelloAnswer(connection, Socks5Protocol.MethodNoAcceptable);
                     connection.State = ConnectionState.ClosingAfterReply;
+                    _handshakeTimeouts.Add(connection);
                     break;
                 case ParseRes.Succesfull:
                     connection.ClientTargetBuffer.Consume(lenght);
@@ -340,6 +378,8 @@ public class ProxyServer
 
     private void StartRequest(Connection connection, ConnectRequest request)
     {
+        _handshakeTimeouts.Remove(connection);
+
         if (request.Command == Socks5Protocol.CmdUdpAssociate)
         {
             StartUdpAssociate(connection, request);
@@ -566,6 +606,7 @@ public class ProxyServer
             _targets[target] = connection;
             target.Blocking = false;
             connection.State = ConnectionState.Connecting;
+            _connectTimeouts.Add(connection);
 
             target.Connect(new IPEndPoint(address, port));
         }
@@ -585,6 +626,8 @@ public class ProxyServer
             return;
         }
 
+        _connectTimeouts.Remove(connection);
+
         int err = (int)connection.TargetSocket!.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error)!;
         if (err != 0)
         {
@@ -595,6 +638,7 @@ public class ProxyServer
         var boundEndPoint = (IPEndPoint?)connection.TargetSocket.LocalEndPoint;
         QueueReply(connection, Socks5Protocol.ReplySucceeded, boundEndPoint);
         connection.State = ConnectionState.Relaying;
+        UpdateRelay(connection);
     }
 
     private static byte MapConnectError(SocketError error)
@@ -634,7 +678,8 @@ public class ProxyServer
                         ProcessData(connection);
                     }
                 }
-                else if (connection.State == ConnectionState.Relaying)
+                else if (connection.State is ConnectionState.Resolving or ConnectionState.Connecting
+                         or ConnectionState.Relaying)
                 {
                     connection.ClientReadClosed = true;
                     UpdateRelay(connection);
@@ -789,8 +834,10 @@ public class ProxyServer
         _dns.Cancel(connection);
         CloseTarget(connection);
         CloseUdp(connection);
+        _connectTimeouts.Remove(connection);
         QueueReply(connection, code);
         connection.State = ConnectionState.ClosingAfterReply;
+        _handshakeTimeouts.Add(connection);
     }
 
     private void CloseTarget(Connection connection)
@@ -827,6 +874,8 @@ public class ProxyServer
         }
 
         connection.State = ConnectionState.Closed;
+        _handshakeTimeouts.Remove(connection);
+        _connectTimeouts.Remove(connection);
         _dns.Cancel(connection);
         CloseTarget(connection);
         CloseUdp(connection);
